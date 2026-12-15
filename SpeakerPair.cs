@@ -181,24 +181,41 @@ static class Au {
   }
 }
 
+// Delay line that also follows each speaker's own clock. It resamples by tiny amounts with a windowed-sinc filter,
+// so speakers stay lined up without dropped or repeated samples.
 class Ring {
-  const int Len = Engine.Rate * 4; float[] a = new float[Len], b = new float[Len]; long w, rd; int target = -1; bool priming = true; double avg; int since;
+  const int Len = Engine.Rate * 4, Taps = 32, Phases = 512; static readonly float[] Fir = MakeFir();
+  float[] a = new float[Len], b = new float[Len]; long w, rd; double frac, step = 1, avg; int target = -1; bool priming = true;
   public int Slack = Engine.Rate * 120 / 1000, Under, Trims;
+  static float[] MakeFir() {
+    var t = new float[(Phases + 1) * Taps];
+    for (int p = 0; p <= Phases; p++) {
+      double sum = 0; var h = new double[Taps];
+      for (int k = 0; k < Taps; k++) {
+        double x = k - (Taps / 2 - 1) - p / (double)Phases, u = x / (Taps / 2); if (Math.Abs(u) >= 1) continue;
+        h[k] = (Math.Abs(x) < 1e-9 ? 1 : Math.Sin(Math.PI * x) / (Math.PI * x)) * (0.42 + 0.5 * Math.Cos(Math.PI * u) + 0.08 * Math.Cos(2 * Math.PI * u)); sum += h[k];
+      }
+      for (int k = 0; k < Taps; k++) t[p * Taps + k] = (float)(h[k] / sum);
+    }
+    return t;
+  }
   public int Queued { get { return (int)(w - rd); } }
   public void Push(float l, float r) { int i = (int)(w++ % Len); a[i] = l; b[i] = r; }
-  public void Clear() { rd = w; priming = true; }
+  public void Clear() { rd = w; frac = 0; priming = true; }
   public void Ready(int ms) {
     int t = Engine.Rate * ms / 1000;
     if (priming) avg = t; else avg += (w - rd - avg) * 0.01; // smoothed queue length
-    if (t != target) { target = t; avg = t; if (!priming) rd = Math.Max(0, w - t); }
-    if (w - rd > target + Slack) { rd = w - target; avg = target; Trims++; }
+    if (t != target) { target = t; avg = t; if (!priming) { rd = Math.Max(0, w - t); frac = 0; } }
+    if (w - rd > target + Slack) { rd = w - target; frac = 0; avg = target; Trims++; }
     if (priming && w - rd >= target) priming = false;
+    step = 1 + Math.Max(-0.001, Math.Min(0.001, (avg - target) / Engine.Rate * 0.1)); // at most 0.1%, far too small to hear as pitch
   }
   public void Next(out float l, out float r) {
     l = r = 0; if (priming) return;
-    // Every speaker has its own clock: skip or repeat a single sample now and then so the delay stays put
-    if (++since >= 960 && rd > 0) { if (avg > target + 96 && w - rd > 1) { rd++; avg--; since = 0; } else if (avg < target - 96) { rd--; avg++; since = 0; } }
-    if (rd < w) { int i = (int)(rd++ % Len); l = a[i]; r = b[i]; } else { priming = true; Under++; }
+    if (rd + Taps / 2 >= w) { priming = true; Under++; return; }
+    double ph = frac * Phases; int p = (int)ph; float m = (float)(ph - p); int c = p * Taps, i = (int)((rd - (Taps / 2 - 1) + Len) % Len);
+    for (int k = 0; k < Taps; k++) { float h = Fir[c + k] + (Fir[c + k + Taps] - Fir[c + k]) * m; l += a[i] * h; r += b[i] * h; if (++i == Len) i = 0; }
+    frac += step; if (frac >= 1) { int n = (int)frac; rd += n; frac -= n; }
   }
 }
 
@@ -304,10 +321,10 @@ class Engine {
           IntPtr p; int f, fl; long x, y; Au.Ck("Capture", cap.GetBuffer(out p, out f, out fl, out x, out y));
           var b = new float[f * 2]; if ((fl & 2) == 0) Marshal.Copy(p, b, 0, b.Length);
           Au.Ck("Capture", cap.ReleaseBuffer(f));
-          Out ol = Outs[0], or = Outs[1], of = Outs[2], ob = Outs[3]; bool split = ol != null && or != null; // a lone side gets the whole song
+          Out ol = Outs[0], or = Outs[1], of = Outs[2], ob = Outs[3]; bool split = ol != null && or != null; // left and right split the song; every other speaker gets it in full stereo
           for (int i = 0; i < f; i++) {
-            float a = b[2 * i], z = b[2 * i + 1], m = (a + z) / 2, pl = split ? a : m, pr = split ? z : m;
-            if (ol != null) ol.Music.Push(pl, pl); if (or != null) or.Music.Push(pr, pr); if (of != null) of.Music.Push(m, m); if (ob != null) ob.Music.Push(m, m);
+            float a = b[2 * i], z = b[2 * i + 1], lr = split ? a : z, rl = split ? z : a;
+            if (ol != null) ol.Music.Push(a, lr); if (or != null) or.Music.Push(rl, z); if (of != null) of.Music.Push(a, z); if (ob != null) ob.Music.Push(a, z);
           }
           Au.Ck("Capture", cap.GetNextPacketSize(out n));
         }
@@ -511,7 +528,7 @@ class Main : Form {
     }
     go.Enabled = !tuning; sync.Enabled = !tuning && !busy[0] && !busy[1] && !busy[2] && !busy[3]; string sy = tuning ? "Syncing..." : "Sync"; if (sync.Text != sy) sync.Text = sy;
     swap.Enabled = !tuning && !run && !busy[0] && !busy[1] && !busy[2] && !busy[3]; string b = live ? "Stop" : run ? "Connecting... (click to cancel)" : "Start"; if (go.Text != b) go.Text = b;
-    string pl = On(0) && On(1) ? "Playing in stereo" + (On(2) && On(3) ? ", with the full mix in front and back" : On(2) ? ", with the full mix in front" : On(3) ? ", with the full mix at the back" : "") + ". If one speaker sounds early, press Sync." : "Playing the full mix on every speaker that is on.";
+    string pl = On(0) && On(1) ? "Playing in stereo" + (On(2) && On(3) ? ", with the whole song in stereo in front and back" : On(2) ? ", with the whole song in stereo in front" : On(3) ? ", with the whole song in stereo at the back" : "") + ". If one speaker sounds early, press Sync." : "Playing the whole song in stereo on every speaker that is on.";
     pl += " Closing this window stops it.";
     if (live && !tuning && msg.ForeColor == Color.Black && msg.Text != pl) msg.Text = pl;
   }

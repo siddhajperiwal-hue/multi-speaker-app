@@ -1,5 +1,5 @@
 using System; using System.Diagnostics; using System.Drawing; using System.IO; using System.Reflection; using System.Windows.Forms; using Microsoft.Win32;
-[assembly: AssemblyTitle("Speaker Pair Setup")] [assembly: AssemblyProduct("Speaker Pair")] [assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyTitle("Speaker Pair Setup")] [assembly: AssemblyProduct("Speaker Pair")] [assembly: AssemblyVersion("1.2.0.0")]
 // Installs for the current user only, so no administrator rights are needed.
 static class Setup {
   const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\SpeakerPair";
@@ -22,7 +22,7 @@ static class Setup {
     string me = Assembly.GetExecutingAssembly().Location; if (!string.Equals(me, Un, StringComparison.OrdinalIgnoreCase)) File.Copy(me, Un, true);
     Link(Menu); if (desktop) Link(Desk);
     using (var k = Registry.CurrentUser.CreateSubKey(Key)) {
-      k.SetValue("DisplayName", "Speaker Pair"); k.SetValue("DisplayVersion", "1.1"); k.SetValue("DisplayIcon", App); k.SetValue("InstallLocation", Dir);
+      k.SetValue("DisplayName", "Speaker Pair"); k.SetValue("DisplayVersion", "1.2"); k.SetValue("DisplayIcon", App); k.SetValue("InstallLocation", Dir);
       k.SetValue("UninstallString", "\"" + Un + "\" /uninstall"); k.SetValue("QuietUninstallString", "\"" + Un + "\" /uninstall /S"); k.SetValue("NoModify", 1); k.SetValue("NoRepair", 1);
     }
   }

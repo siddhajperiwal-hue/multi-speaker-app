@@ -4,7 +4,7 @@ A small Windows app that plays your PC's sound on up to four speakers at once: l
 
 ## Features
 
-- **Left and right** play as a stereo pair. **Front and back** play the full mix.
+- **Left and right** play as a stereo pair. **Front and back** play the whole song in stereo.
 - Volume, delay, test sound and on/off for each speaker, usable while music is playing.
 - **Sync** chirps on each speaker, listens with a wired microphone and sets the delays so they line up.
 - If one speaker drops out, the others keep playing.
