@@ -185,7 +185,7 @@ static class Au {
 // so speakers stay lined up without dropped or repeated samples.
 class Ring {
   const int Len = Engine.Rate * 4, Taps = 32, Phases = 512; static readonly float[] Fir = MakeFir();
-  float[] a = new float[Len], b = new float[Len]; long w, rd; double frac, step = 1, avg; int target = -1; bool priming = true;
+  float[] a = new float[Len], b = new float[Len]; long w, rd, old; int fade; double frac, step = 1, avg; const int Fade = Engine.Rate / 20; int target = -1; bool priming = true;
   public int Slack = Engine.Rate * 120 / 1000, Under, Trims;
   static float[] MakeFir() {
     var t = new float[(Phases + 1) * Taps];
@@ -205,7 +205,7 @@ class Ring {
   public void Ready(int ms) {
     int t = Engine.Rate * ms / 1000;
     if (priming) avg = t; else avg += (w - rd - avg) * 0.01; // smoothed queue length
-    if (t != target) { target = t; avg = t; if (!priming) { rd = Math.Max(0, w - t); frac = 0; } }
+    if (t != target) { target = t; avg = t; if (!priming) { old = rd; fade = Fade; rd = Math.Max(0, w - t); frac = 0; } }
     if (w - rd > target + Slack) { rd = w - target; frac = 0; avg = target; Trims++; }
     if (priming && w - rd >= target) priming = false;
     step = 1 + Math.Max(-0.001, Math.Min(0.001, (avg - target) / Engine.Rate * 0.1)); // at most 0.1%, far too small to hear as pitch
@@ -215,6 +215,9 @@ class Ring {
     if (rd + Taps / 2 >= w) { priming = true; Under++; return; }
     double ph = frac * Phases; int p = (int)ph; float m = (float)(ph - p); int c = p * Taps, i = (int)((rd - (Taps / 2 - 1) + Len) % Len);
     for (int k = 0; k < Taps; k++) { float h = Fir[c + k] + (Fir[c + k + Taps] - Fir[c + k]) * m; l += a[i] * h; r += b[i] * h; if (++i == Len) i = 0; }
+    if (fade > 0) { // blend from the old position to the new one so the change doesn't click
+      float g = fade-- / (float)Fade; if (old < w) { int q = (int)(old++ % Len); l = l * (1 - g) + a[q] * g; r = r * (1 - g) + b[q] * g; }
+    }
     frac += step; if (frac >= 1) { int n = (int)frac; rd += n; frac -= n; }
   }
 }
@@ -230,6 +233,13 @@ class Out {
     int buf; Au.Ck("Starting " + name, c.GetBufferSize(out buf)); keep = Math.Min(buf, Engine.Rate * keepMs / 1000);
     long lat; if (c.GetStreamLatency(out lat) >= 0) DeviceMs = lat / 10000.0;
   }
+  // Auto-sync fingerprint: noise unique to this speaker, about 26 dB below the music's own treble so the music hides it
+  public const int SentLen = Engine.Rate * 20; public readonly float[] Sent = new float[SentLen]; public long Frames; public readonly List<double[]> Marks = new List<double[]>();
+  public volatile bool Pilot; public float[] Noise; float low, env; const float PilotGain = 0.05f;
+  float Print(float l, float r) {
+    float x = (Math.Abs(l) > Math.Abs(r) ? l : r); low += 0.23f * (x - low); float h = x - low, e = h * h; env += (e - env) * (e > env ? 0.02f : 0.002f);
+    float p = Pilot && Noise != null ? Noise[(int)(Frames % Noise.Length)] * (float)Math.Sqrt(env) * PilotGain : 0; Sent[(int)(Frames++ % SentLen)] = p; return p;
+  }
   public void Start() { Au.Ck("Starting " + name, c.Start()); }
   public void Stop() { c.Stop(); Marshal.ReleaseComObject(r); Marshal.ReleaseComObject(c); }
   public static int BufferMs(bool bt) { return bt ? 60 + 40 : 22 + 20; } // what Pump and the ring add on top of the device
@@ -238,12 +248,13 @@ class Out {
     if (WantTone == 1) { WantTone = 0; tone = Engine.Rate; }
     int pad; Au.Ck(name, c.GetCurrentPadding(out pad)); int n = keep - pad;
     if (n > 0) {
+      lock (Marks) { Marks.Add(new[] { Frames, Tuner.Now() + pad * 1000.0 / Engine.Rate }); if (Marks.Count > 8000) Marks.RemoveRange(0, 2000); }
       var o = new float[n * 2];
       for (int i = 0; i < n; i++) {
         float ml, mr; Music.Next(out ml, out mr);
         ml *= music; mr *= music;
         if (tone > 0) { float t = 0.2f * music * (float)Math.Sin(2 * Math.PI * 660 * tone / Engine.Rate) * Math.Min(1f, Math.Min(tone, Engine.Rate - tone) / 1000f); ml = ml * 0.2f + t; mr = mr * 0.2f + t; tone--; }
-        o[2 * i] = ml; o[2 * i + 1] = mr;
+        float fp = Print(ml, mr); o[2 * i] = ml + fp; o[2 * i + 1] = mr + fp;
       }
       IntPtr p; Au.Ck(name, r.GetBuffer(n, out p)); Marshal.Copy(o, 0, p, o.Length); Au.Ck(name, r.ReleaseBuffer(n, 0));
     }
@@ -260,7 +271,7 @@ class Engine {
   [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int cls, int[] info, int size);
   // Sides: 0 left, 1 right, 2 front, 3 back
   public readonly bool[] On = { true, true, false, false }; public readonly int[] Delay = new int[4]; public readonly Out[] Outs = new Out[4]; public readonly Spk[] Sp = new Spk[4];
-  public volatile bool Live, Quiet; public Action<int, string> SideFailed;
+  public volatile bool Live, Quiet, Auto; public double Goal = double.NaN; /* total delay at which everything last lined up */ public Action<int, string> SideFailed;
   public volatile bool Running;
   volatile bool stop; Thread th; public Action<string> Ended; // null = stopped normally
   public Action<string> SaveRestore, SaveSpare; public volatile Spk Cap;
@@ -286,7 +297,7 @@ class Engine {
   // One speaker dropping out shouldn't stop the others
   void Side(int k, IntPtr fmt, Action<Out> work) {
     if (!On[k]) { if (Outs[k] != null) Close(k); return; }
-    try { if (Outs[k] == null) Outs[k] = Open(Sp[k], fmt); work(Outs[k]); }
+    try { if (Outs[k] == null) { var made = Open(Sp[k], fmt); made.Noise = AutoSync.Noise[k]; Outs[k] = made; } Outs[k].Pilot = Auto && !Quiet; work(Outs[k]); }
     catch (Exception x) {
       On[k] = false; Close(k); if (!AnyOn) throw;
       SideFailed(k, Sp[k].Name + " dropped out, so it was turned off. The rest keep playing. (" + x.Message + ")");
@@ -356,7 +367,7 @@ class Engine {
 class Tuner {
   const int R = Engine.Rate, N = R * 3 / 10, Shots = 3;
   IntPtr fmt; IAudioClient mc; IAudioCaptureClient cap; List<float> rec = new List<float>(); List<double[]> marks = new List<double[]>(); float[] ch = new float[N];
-  static double Now() { return System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency; }
+  public static double Now() { return System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency; }
   public static Spk FindMic() { // Bluetooth call mics would drop their speaker to phone quality, so skip them
     var l = Au.List(1).FindAll(m => m.On && !m.HandsFree && !m.Bt && !Au.IsVirtual(m)); string d = Au.Default(1); return l.Find(m => m.Id == d) ?? (l.Count > 0 ? l[0] : null);
   }
@@ -407,6 +418,143 @@ class Tuner {
   }
 }
 
+// Keeps speakers lined up while music plays, by finding each speaker's fingerprint in what the microphone hears
+class AutoSync {
+  const int R = Engine.Rate, N = 65536, MaxLag = R * 8 / 10, B = N - MaxLag, Blocks = 22, Need = B * Blocks + MaxLag + R / 2;
+  public static readonly float[][] Noise = MakeNoise();
+  static double[] cs, sn;
+  readonly Engine en; readonly Spk mic; volatile bool stop; readonly float[] rec = new float[R * 20]; long got; readonly List<double[]> marks = new List<double[]>();
+  public Action<string> Status, Failed; public Action<int[]> Apply; double[] last; volatile bool busy; readonly double[][] memory = new double[4][]; readonly double[] seen = new double[4];
+  public AutoSync(Engine e, Spk m) { en = e; mic = m; }
+  public void Start() { var t = new Thread(Listen); t.SetApartmentState(ApartmentState.MTA); t.IsBackground = true; t.Start(); }
+  public void Stop() { stop = true; en.Auto = false; }
+
+  static void Fft(double[] re, double[] im, bool inv) {
+    int n = re.Length; if (cs == null) { var c = new double[n / 2]; var q = new double[n / 2]; for (int i = 0; i < n / 2; i++) { c[i] = Math.Cos(2 * Math.PI * i / n); q[i] = Math.Sin(2 * Math.PI * i / n); } sn = q; cs = c; }
+    for (int i = 1, j = 0; i < n; i++) { int b = n >> 1; for (; (j & b) != 0; b >>= 1) j ^= b; j ^= b; if (i < j) { double t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+    for (int len = 2; len <= n; len <<= 1) {
+      int h = len / 2, st = n / len;
+      for (int i = 0; i < n; i += len) for (int k = 0, t = 0; k < h; k++, t += st) {
+        double c = cs[t], d = inv ? sn[t] : -sn[t]; int a = i + k, b = a + h; double x = re[b] * c - im[b] * d, y = re[b] * d + im[b] * c;
+        re[b] = re[a] - x; im[b] = im[a] - y; re[a] += x; im[a] += y;
+      }
+    }
+  }
+  const int Lo = (int)(2000L * N / R), Hi = (int)(8000L * N / R);
+  static float[][] MakeNoise() { // four unrelated 2-8 kHz noise loops
+    var all = new float[4][];
+    for (int k = 0; k < 4; k++) {
+      var rnd = new Random(7001 + 97 * k); var re = new double[N]; var im = new double[N];
+      for (int i = Lo; i < Hi; i++) { double p = rnd.NextDouble() * 2 * Math.PI; re[i] = Math.Cos(p); im[i] = Math.Sin(p); re[N - i] = re[i]; im[N - i] = -im[i]; }
+      Fft(re, im, true); double e = 0; foreach (var v in re) e += v * v; e = Math.Sqrt(e / N); all[k] = new float[N]; for (int i = 0; i < N; i++) all[k][i] = (float)(re[i] / e);
+    }
+    return all;
+  }
+  // Straight-line fit of time against sample number; smooths out the 10 ms steps Windows reports in
+  static double[] Fit(List<double[]> m) {
+    double n = m.Count, x0 = m[0][0], y0 = m[0][1], sx = 0, sy = 0, xx = 0, xy = 0; foreach (var p in m) { double x = p[0] - x0, y = p[1] - y0; sx += x; sy += y; xx += x * x; xy += x * y; }
+    double k = (n * xy - sx * sy) / (n * xx - sx * sx); return new[] { x0, y0 + (sy - k * sx) / n, k };
+  }
+  static double At(double[] f, double ms) { return f[0] + (ms - f[1]) / f[2]; }
+
+  void Listen() {
+    IAudioClient mc = null; IAudioCaptureClient cap = null; IntPtr fmt = Marshal.AllocHGlobal(18);
+    try {
+      Marshal.WriteInt16(fmt, 0, 3); Marshal.WriteInt16(fmt, 2, 2); Marshal.WriteInt32(fmt, 4, R); Marshal.WriteInt32(fmt, 8, R * 8); Marshal.WriteInt16(fmt, 12, 8); Marshal.WriteInt16(fmt, 14, 32); Marshal.WriteInt16(fmt, 16, 0);
+      IMMDevice d; Au.Ck("Opening the microphone", Au.Enum().GetDevice(mic.Id, out d)); mc = Au.Act<IAudioClient>(d);
+      int hr = mc.Initialize(0, 0x88000000, 10000000, 0, fmt, IntPtr.Zero);
+      if ((uint)hr == 0x80070005) throw new Exception("Windows is blocking the microphone. Allow desktop apps in Settings > Privacy & security > Microphone.");
+      Au.Ck("Opening the microphone", hr); cap = Au.Svc<IAudioCaptureClient>(mc); Au.Ck("Opening the microphone", mc.Start());
+      long from = 0; string sides = "";
+      while (!stop) {
+        int n; Au.Ck("The microphone", cap.GetNextPacketSize(out n));
+        while (n > 0) {
+          IntPtr p; int f, fl; long x, q; Au.Ck("The microphone", cap.GetBuffer(out p, out f, out fl, out x, out q)); var b = new float[f * 2]; if ((fl & 2) == 0) Marshal.Copy(p, b, 0, b.Length); Au.Ck("The microphone", cap.ReleaseBuffer(f));
+          marks.Add(new[] { got, q / 10000.0 }); if (marks.Count > 3000) marks.RemoveRange(0, 800); for (int i = 0; i < f; i++) rec[(int)(got++ % rec.Length)] = b[2 * i];
+          Au.Ck("The microphone", cap.GetNextPacketSize(out n));
+        }
+        string now = ""; for (int k = 0; k < 4; k++) now += en.Outs[k] == null ? "-" : en.Outs[k].GetHashCode() + ",";
+        bool ready = en.Live && !en.Quiet; en.Auto = ready;
+        if (now != sides && sides != "" && en.Live && !en.Quiet) en.Goal = double.NaN;
+        if (!ready || now != sides) { sides = now; from = got; last = null; if (!busy) Array.Clear(memory, 0, 4); Status(en.Live ? "Listening..." : "Waiting for Start"); } // start over after any change
+        if (ready && !busy && got - from >= Need + R / 2) {
+          from = got - MaxLag; busy = true; var snap = Snap(); var t = new Thread(() => { try { Analyse(snap); } catch (Exception x) { Log("error " + x); } busy = false; }); t.Priority = ThreadPriority.BelowNormal; t.IsBackground = true; t.Start();
+        }
+        Thread.Sleep(20);
+      }
+    } catch (Exception x) { if (!stop) Failed(x.Message); }
+    finally { en.Auto = false; try { if (mc != null) { mc.Stop(); Marshal.ReleaseComObject(mc); } } catch { } Marshal.FreeHGlobal(fmt); }
+  }
+  class Shot { public float[] Mic; public double T0; public double[] MicFit; public long MicFrom; public float[][] Ref = new float[4][]; public bool[] On = new bool[4]; }
+  Shot Snap() {
+    var s = new Shot(); long a = got - Need; var mm = marks.FindAll(m => m[0] >= a); s.MicFit = Fit(mm); s.MicFrom = a; s.Mic = new float[Need]; for (int i = 0; i < Need; i++) s.Mic[i] = rec[(int)((a + i) % rec.Length)];
+    s.T0 = s.MicFit[1] + (a - s.MicFit[0]) * s.MicFit[2] + 5;
+    for (int k = 0; k < 4; k++) {
+      var o = en.Outs[k]; if (o == null) continue; List<double[]> om; lock (o.Marks) om = o.Marks.FindAll(m => m[1] >= s.T0 - 500); if (om.Count < 50) continue;
+      var f = Fit(om); long st = (long)Math.Round(At(f, s.T0)); if (st < 0 || o.Frames - st > Out.SentLen - R || o.Frames - st < B * Blocks) continue;
+      s.On[k] = true; s.Ref[k] = new float[B * Blocks]; for (int b = 0; b < Blocks; b++) { long q = (long)Math.Round(At(f, s.T0 + b * (B * 1000.0 / R))); for (int i = 0; i < B; i++, q++) s.Ref[k][b * B + i] = Math.Abs(o.Sent[(int)(q % Out.SentLen)]) > 1e-7f ? Noise[k][(int)(q % N)] : 0; }
+    }
+    return s;
+  }
+  static void Log(string t) { string f = Environment.GetEnvironmentVariable("SPEAKERPAIR_LOG"); if (f != null) try { File.AppendAllText(f, DateTime.Now.ToString("T") + " " + t + Environment.NewLine); } catch { } }
+  void Analyse(Shot s) {
+    var sum = new double[4][]; var energy = new double[4]; for (int k = 0; k < 4; k++) sum[k] = new double[MaxLag];
+    double[] mr = new double[N], mi = new double[N], rr = new double[N], ri = new double[N], mag = new double[N / 2 + 1], mag2 = new double[N];
+    for (int b = 0; b < Blocks && !stop; b++) {
+      int at = (int)Math.Round(At(s.MicFit, s.T0 + b * (B * 1000.0 / R)) - s.MicFrom); if (at < 0 || at + N > s.Mic.Length) continue;
+      for (int i = 0; i < N; i++) { mr[i] = s.Mic[at + i]; mi[i] = 0; } Fft(mr, mi, false);
+      // flatten the spectrum so loud notes don't swamp the fingerprints
+      for (int i = 0; i <= N / 2; i++) mag[i] = mr[i] * mr[i] + mi[i] * mi[i]; double run = 0; const int W = 24; for (int i = Lo - W; i < Lo + W; i++) run += mag[i];
+      var wt = new double[Hi - Lo]; for (int i = Lo; i < Hi; i++) { run += mag[i + W] - mag[i - W]; wt[i - Lo] = 1 / Math.Sqrt(run / (2 * W) + 1e-15); }
+      for (int i = 0; i < N; i++) { if (i >= Lo && i < Hi) { mr[i] *= 2 * wt[i - Lo]; mi[i] *= 2 * wt[i - Lo]; } else mr[i] = mi[i] = 0; } Fft(mr, mi, true);
+      const int E = 120; run = 0; for (int i = 0; i < N; i++) mag2[i] = mr[i] * mr[i] + mi[i] * mi[i]; for (int i = 0; i < E; i++) run += mag2[i]; double all = 0; foreach (var v in mag2) all += v; all /= N;
+      for (int i = 0; i < N; i++) { if (i + E < N) run += mag2[i + E]; if (i - E - 1 >= 0) run -= mag2[i - E - 1]; mr[i] /= Math.Sqrt(Math.Max(run, 0) / (2 * E + 1) + all * 1e-3); mi[i] = 0; } Fft(mr, mi, false);
+      for (int k = 0; k < 4; k++) {
+        if (!s.On[k]) continue; double e = 0; for (int i = 0; i < N; i++) { rr[i] = i < B ? s.Ref[k][b * B + i] : 0; ri[i] = 0; e += rr[i] * rr[i]; } energy[k] += e; if (e < 1e-9) continue;
+        Fft(rr, ri, false);
+        for (int i = 0; i <= N / 2; i++) { if (i < Lo || i >= Hi) { rr[i] = ri[i] = 0; } else { double x = mr[i] * rr[i] + mi[i] * ri[i], y = mi[i] * rr[i] - mr[i] * ri[i]; rr[i] = x; ri[i] = y; } }
+        for (int i = N / 2 + 1; i < N; i++) rr[i] = ri[i] = 0; // one-sided, so the result's size is the envelope
+        Fft(rr, ri, true); for (int i = 0; i < MaxLag; i++) sum[k][i] += (rr[i] * rr[i] + ri[i] * ri[i]) / e;
+      }
+    }
+    var lat = new double[4]; var before = (double[])seen.Clone(); int heard = 0, on = 0; bool music = false; string log = "";
+    for (int k = 0; k < 4; k++) {
+      lat[k] = double.NaN; if (!s.On[k]) continue; on++; if (energy[k] > B * 2) music = true;
+      double peak = 0; foreach (var v in sum[k]) peak += v; peak /= MaxLag; var now = new double[MaxLag]; if (peak <= 0) continue;
+      for (int i = 0; i < MaxLag; i++) now[i] = sum[k][i] / peak + (memory[k] != null ? 0.6 * memory[k][i] : 0); memory[k] = now;
+      const int H = 24, V = 960; var cum = new double[MaxLag + 1]; for (int i = 0; i < MaxLag; i++) cum[i + 1] = cum[i] + now[i];
+      double mean = 0, sq = 0, best = -1e9; int pos = 0, c = 0;
+      for (int i = H; i + H < MaxLag; i++) { int a = Math.Max(0, i - V), z0 = Math.Min(MaxLag, i + V); double q = (cum[i + H] - cum[i - H]) / (2 * H) - (cum[z0] - cum[a]) / (z0 - a); mean += q; sq += q * q; c++; if (q > best) { best = q; pos = i; } }
+      mean /= c; double z = (best - mean) / Math.Sqrt(Math.Max(1e-30, sq / c - mean * mean)), ms = pos * 1000.0 / R; log += "  " + k + ": " + ms.ToString("F1") + "ms z=" + z.ToString("F1");
+      if (z > 9 || (z > 6.5 && Math.Abs(seen[k] - ms) < 4) || (z > 5 && Math.Abs(seen[k] - ms) < 1.5)) { lat[k] = ms; heard++; } seen[k] = ms;
+    }
+    Log(log); if (stop || en.Quiet) return;
+    if (!music) { Status("Waiting for music"); last = null; return; }
+    bool known = !double.IsNaN(en.Goal); if (heard < (known ? 1 : 2)) { Status("Can't hear enough speakers"); return; }
+    var prev = last; last = lat; double lo = 1e9, hi = -1e9, top = 0; bool agree = prev != null; var total = new double[4];
+    for (int k = 0; k < 4; k++) if (!double.IsNaN(lat[k])) {
+      var sp = en.Sp[k]; total[k] = lat[k] + Out.BufferMs(sp.Bt); double arr = total[k] + en.Delay[k]; lo = Math.Min(lo, arr); hi = Math.Max(hi, arr); top = Math.Max(top, total[k]);
+      if (Math.Abs(before[k] - lat[k]) > 8) agree = false; // "before" also remembers speakers that were only just too faint to count
+    }
+    string some = heard < on ? " (" + heard + " of " + on + " heard)" : "";
+    bool together = hi - lo <= 15;
+    if (together && (heard > 1 || Math.Abs(hi - en.Goal) <= 15)) { if (heard == on || heard > 2) en.Goal = (lo + hi) / 2; Status("In sync" + some); return; }
+    if (!agree) { Status("Checking a slip..."); return; } // act only when two checks in a row agree
+    var set = new int[4]; for (int k = 0; k < 4; k++) set[k] = -1;
+    if (heard == on) { for (int k = 0; k < 4; k++) if (s.On[k]) set[k] = (int)Math.Min(800, Math.Round(top - total[k])); en.Goal = top; } // smallest possible delays
+    else { // some can't be heard: only bring stragglers back to where most of the others are
+      var arr = new List<double>(); for (int k = 0; k < 4; k++) if (!double.IsNaN(lat[k])) arr.Add(total[k] + en.Delay[k]); arr.Sort(); double goal = 0; int most = 0;
+      foreach (double x in arr) { var near = arr.FindAll(y => Math.Abs(y - x) <= 15); if (near.Count > most) { most = near.Count; goal = near[near.Count / 2]; } }
+      if (known) goal = en.Goal; // we know where the others are even if they are hard to hear
+      else if (most < 2 || most * 2 <= on - 1) { Status("Slip found, but can't hear" + Environment.NewLine + "enough speakers to fix it"); return; }
+      double lift = 0; for (int k = 0; k < 4; k++) if (!double.IsNaN(lat[k])) lift = Math.Max(lift, total[k] - goal); // slower than the rest: everyone else has to wait
+      if (lift < 2) lift = 0; en.Goal = goal + lift;
+      for (int k = 0; k < 4; k++) if (s.On[k]) { bool off = !double.IsNaN(lat[k]) && Math.Abs(total[k] + en.Delay[k] - goal) > 5; set[k] = (int)Math.Max(0, Math.Min(800, Math.Round(off ? goal + lift - total[k] : en.Delay[k] + lift))); }
+    }
+    Log("adjust " + string.Join(",", Array.ConvertAll(set, v => v.ToString()))); Apply(set); Status("Corrected " + DateTime.Now.ToString("t") + some);
+  }
+}
+
 class Main : Form {
   static string cfgPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.txt");
   Dictionary<string, string> cfg = new Dictionary<string, string>();
@@ -414,7 +562,7 @@ class Main : Form {
   ComboBox[] box = new ComboBox[4]; Label[] st = new Label[4], dl = new Label[4]; ProgressBar[] lv = new ProgressBar[4]; TrackBar[] tb = new TrackBar[4]; Button[] test = new Button[4], pw = new Button[4]; bool[] busy = new bool[4];
   static string[] Side = { "Left", "Right", "Front", "Back" };
   TrackBar[] vb = new TrackBar[4]; Label[] vl = new Label[4]; DateTime[] touched = new DateTime[4]; bool syncing;
-  Button go, swap, sync; bool tuning; Label msg; System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer(); int n;
+  Button go, swap, sync; bool tuning; CheckBox au; Label aus; AutoSync auto; Label msg; System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer(); int n;
   string G(string k) { string v; return cfg.TryGetValue(k, out v) ? v : ""; }
   void Save() { lock (cfg) { var o = new List<string>(); foreach (var p in cfg) o.Add(p.Key + "=" + p.Value); File.WriteAllLines(cfgPath, o.ToArray()); } }
   T Add<T>(T c, int x, int y, int w, int h, string text) where T : Control { c.SetBounds(x, y, w, h); if (text != null) c.Text = text; Controls.Add(c); return c; }
@@ -443,8 +591,8 @@ class Main : Form {
         touched[k] = DateTime.Now; try { Au.SetVol(s.Id, vb[k].Value); } catch (Exception x2) { msg.ForeColor = Color.Firebrick; msg.Text = s.Name + ": " + x2.Message; }
       };
       dl[i] = Add(new Label(), x, 246, 260, 22, "");
-      tb[i] = Add(new TrackBar { Maximum = 500, TickFrequency = 50, SmallChange = 5, LargeChange = 20, AccessibleName = side + " delay" }, x, 268, 260, 45, null);
-      int d; int.TryParse(G("delay" + i), out d); tb[i].Value = Math.Max(0, Math.Min(500, d));
+      tb[i] = Add(new TrackBar { Maximum = 800, TickFrequency = 50, SmallChange = 5, LargeChange = 20, AccessibleName = side + " delay" }, x, 268, 260, 45, null);
+      int d; int.TryParse(G("delay" + i), out d); tb[i].Value = Math.Max(0, Math.Min(800, d));
       tb[i].ValueChanged += (o, e) => { Delays(); cfg["delay" + k] = tb[k].Value.ToString(); Save(); };
     }
     swap = Add(new Button(), 1060, 326, 180, 46, "Swap left and right");
@@ -453,8 +601,10 @@ class Main : Form {
     go = Add(new Button(), 20, 326, 828, 46, "Start"); go.Font = new Font("Segoe UI Semibold", 12f);
     go.Click += (o, e) => Toggle();
     sync = Add(new Button(), 864, 326, 180, 46, "Sync"); sync.Font = go.Font; sync.Click += (o, e) => Tune();
-    msg = Add(new Label(), 20, 382, 1220, 44, "Pick your speakers, then press Start."); msg.ForeColor = Color.Black;
+    msg = Add(new Label(), 20, 382, 1010, 44, "Pick your speakers, then press Start."); msg.ForeColor = Color.Black;
     en.SideFailed = (k, t) => { try { BeginInvoke((Action)(() => { SetOn(k, false); msg.ForeColor = Color.Firebrick; msg.Text = t; ShowState(); })); } catch { } };
+    au = Add(new CheckBox(), 1062, 380, 178, 26, "Auto-sync"); aus = Add(new Label { ForeColor = Color.DimGray }, 1060, 406, 190, 24, "");
+    au.CheckedChanged += (o, e) => AutoToggle();
     en.SaveRestore = s => { lock (cfg) cfg["restore"] = s; Save(); };
     en.SaveSpare = s => { lock (cfg) cfg["spare"] = s; Save(); };
     en.Ended = err => { try { BeginInvoke((Action)(() => { msg.ForeColor = err == null ? Color.Black : Color.Firebrick; msg.Text = err ?? "Stopped. Sound is back on your normal output."; ShowState(); })); } catch { } };
@@ -467,7 +617,7 @@ class Main : Form {
       if (++n % 40 == 0 && !box[0].DroppedDown && !box[1].DroppedDown && !box[2].DroppedDown && !box[3].DroppedDown) Reload();
       if (n % 5 == 0) ShowState(); if (n % 10 == 0) Volumes();
     }; tick.Start();
-    FormClosing += (o, e) => { tick.Stop(); en.StopWait(); };
+    FormClosing += (o, e) => { if (auto != null) auto.Stop(); tick.Stop(); en.StopWait(); };
   }
   bool On(int k) { return en.On[k]; }
   void SetOn(int k, bool v) { en.On[k] = v; string t = v ? "1" : "0"; if (G("on" + k) != t) { lock (cfg) cfg["on" + k] = t; Save(); } }
@@ -523,7 +673,7 @@ class Main : Form {
     for (int i = 0; i < 4; i++) {
       var s = box[i].SelectedItem as Spk; string t = busy[i] ? "Connecting..." : !On(i) ? "Off" : s == null ? "No speaker chosen" : s.On ? "\u25CF Connected" : "\u25CB Not connected";
       if (st[i].Text != t) st[i].Text = t; st[i].ForeColor = !On(i) ? Color.Gray : s != null && s.On ? Color.ForestGreen : Color.Firebrick;
-      tb[i].Enabled = !tuning; box[i].Enabled = !tuning && !busy[i] && (!run || !On(i)); // a side that is off can be changed while playing
+      tb[i].Enabled = !tuning && !au.Checked; box[i].Enabled = !tuning && !busy[i] && (!run || !On(i)); // a side that is off can be changed while playing
        test[i].Enabled = live && On(i) && !tuning; string q = On(i) ? "Turn off" : "Turn on"; if (pw[i].Text != q) pw[i].Text = q; pw[i].Enabled = !busy[i] && !tuning;
     }
     go.Enabled = !tuning; sync.Enabled = !tuning && !busy[0] && !busy[1] && !busy[2] && !busy[3]; string sy = tuning ? "Syncing..." : "Sync"; if (sync.Text != sy) sync.Text = sy;
@@ -531,6 +681,14 @@ class Main : Form {
     string pl = On(0) && On(1) ? "Playing in stereo" + (On(2) && On(3) ? ", with the whole song in stereo in front and back" : On(2) ? ", with the whole song in stereo in front" : On(3) ? ", with the whole song in stereo at the back" : "") + ". If one speaker sounds early, press Sync." : "Playing the whole song in stereo on every speaker that is on.";
     pl += " Closing this window stops it.";
     if (live && !tuning && msg.ForeColor == Color.Black && msg.Text != pl) msg.Text = pl;
+  }
+  void AutoToggle() {
+    if (auto != null) { auto.Stop(); auto = null; } aus.Text = ""; ShowState(); if (!au.Checked) return;
+    Spk m = null; try { m = Tuner.FindMic(); } catch { }
+    if (m == null) { au.Checked = false; msg.ForeColor = Color.Firebrick; msg.Text = "Auto-sync needs a wired microphone to listen with. Plug in your headset, then try again."; return; }
+    var a = new AutoSync(en, m); auto = a; Action<Action> ui = f => { try { BeginInvoke((Action)(() => { if (auto == a) f(); })); } catch { } };
+    a.Status = t => ui(() => aus.Text = t); a.Failed = t => ui(() => { au.Checked = false; msg.ForeColor = Color.Firebrick; msg.Text = "Auto-sync stopped. " + t; });
+    a.Apply = v => ui(() => { for (int k = 0; k < 4; k++) if (v[k] >= 0 && On(k)) tb[k].Value = v[k]; }); a.Start();
   }
   void Tune() {
     var sides = new List<int>(); var sp = new Spk[4]; string bad = null;
@@ -548,7 +706,7 @@ class Main : Form {
       } catch (Exception x) { err = x.Message; } finally { try { if (t != null) t.Close(); } catch { } en.Quiet = false; }
       try { BeginInvoke((Action)(() => {
         tuning = false; msg.ForeColor = err == null ? Color.ForestGreen : Color.Firebrick;
-        if (err == null) { string res = ""; foreach (int k in sides) { tb[k].Value = (int)Math.Min(500, Math.Round(max - total[k])); res += (res == "" ? "" : ", ") + Side[k].ToLower() + " " + tb[k].Value + " ms"; } msg.Text = "Synced: " + res + ". You can still fine-tune the sliders by hand."; }
+        if (err == null) { en.Goal = max; string res = ""; foreach (int k in sides) { tb[k].Value = (int)Math.Min(800, Math.Round(max - total[k])); res += (res == "" ? "" : ", ") + Side[k].ToLower() + " " + tb[k].Value + " ms"; } msg.Text = "Synced: " + res + ". You can still fine-tune the sliders by hand."; }
         else msg.Text = err + " Delays were not changed."; ShowState(); })); } catch { }
     });
     th.SetApartmentState(ApartmentState.MTA); th.IsBackground = true; th.Start();
